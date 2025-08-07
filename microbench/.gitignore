@@ -9,6 +9,9 @@ double_bandwidth_thread
 *.ko
 *.elf
 venv/
+indexed_access_bandwidth
+random_access_bandwidth
+skiplist_access_bandwidth
 
 # Shared libraries
 *.so

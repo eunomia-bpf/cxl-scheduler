@@ -32,7 +32,7 @@ constexpr int DEFAULT_DURATION = 60;                             // seconds
 constexpr int DEFAULT_NUM_THREADS = 500;    // total threads
 constexpr float DEFAULT_READ_RATIO = 0.5;   // 50% readers, 50% writers
 constexpr size_t DEFAULT_MAX_BANDWIDTH = 0; // 0 means unlimited (MB/s)
-constexpr int DEFAULT_NUMA_NODE = 1;        // Default NUMA node
+constexpr int DEFAULT_NUMA_NODE = 2;        // Default NUMA node
 
 struct ThreadStats {
   size_t bytes_processed = 0;

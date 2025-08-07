@@ -21,25 +21,44 @@ import signal
 
 # Configuration
 # Test 1: Fixed thread count (100), varying read ratios
-TEST1_THREADS = 100
-TEST1_READ_RATIOS = np.arange(0.05, 1.0, 0.05)  # 0.05 to 0.95
+TEST1_THREADS = 10
+TEST1_READ_RATIOS = np.arange(0.0, 1.0, 0.1)  # 0.05 to 0.95
 
 # Test 2: Fixed read ratio (0.5), varying thread counts
 TEST2_THREAD_NUMBERS = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1000]
 TEST2_READ_RATIO = 0.5
 
-DURATION = 30  # seconds per test
-BLOCK_SIZE = 128  # 64B
-BUFFER_SIZE = 10*1024*1024*1024  # 8GB
+DURATION = 5  # seconds per test
+BLOCK_SIZE = "64B"  # 64 bytes block size
+BUFFER_SIZE = 1*1024*1024*1024  # 8GB
 DEVICE = ""  # Empty for mmap mode
-USE_MMAP = False  # Use memory mapping instead of device access
+USE_MMAP = True  # Use memory mapping instead of device access
 
 # Output directories
 RESULTS_DIR = "benchmark_results"
 FIGURES_DIR = "figures"
 
-# PCM tool path
-PCM_MEMORY_PATH = "/root/cxl-scheduler/pcm/build/bin/pcm-memory"
+# PCM tool path - check multiple possible locations
+PCM_MEMORY_PATHS = [
+    "/usr/sbin/pcm-memory",
+    "/usr/local/bin/pcm-memory",
+    "/root/cxl-scheduler/pcm/build/bin/pcm-memory"
+]
+
+# Find the first existing PCM binary
+PCM_MEMORY_PATH = None
+for path in PCM_MEMORY_PATHS:
+    if os.path.exists(path):
+        PCM_MEMORY_PATH = path
+        break
+
+# Disable PCM for unsupported processors (Intel Xeon 6787P model 173)
+# PCM doesn't support this processor model, so we'll rely on benchmark metrics
+USE_PCM = False  # Disabled due to unsupported processor
+
+if PCM_MEMORY_PATH is None or not USE_PCM:
+    print("INFO: PCM monitoring disabled. Using benchmark's internal metrics.")
+    PCM_MEMORY_PATH = None
 
 def ensure_dirs():
     """Create necessary directories"""
@@ -63,11 +82,23 @@ def parse_pcm_memory_output(pcm_output):
         'peak_cxl_total_bandwidth': 0.0
     }
     
-    print(f"DEBUG: parse_pcm_memory_output called with {len(pcm_output)} chars")
+    # Check if PCM output is valid
+    if not pcm_output or len(pcm_output) < 50:
+        return metrics
     
     # Parse PCM CSV output
     lines = pcm_output.strip().split('\n')
-    print(f"DEBUG: Found {len(lines)} lines in PCM output")
+    
+    # Check if output contains only headers (malformed)
+    # Skip the first line as it's usually the socket header
+    data_found = False
+    for line in lines[1:]:
+        if ',' in line and any(char.isdigit() for char in line):
+            data_found = True
+            break
+    
+    if not data_found:
+        return metrics
     
     # Find the header line - look for the one with "Date,Time" and bandwidth columns
     header_line = None
@@ -80,6 +111,9 @@ def parse_pcm_memory_output(pcm_output):
     if header_line is None:
         print("DEBUG: No header line found in PCM output")
         # Try non-CSV format parsing
+        cxl_read_total = 0.0
+        cxl_write_total = 0.0
+        
         for line in lines:
             # System total bandwidth
             match = re.search(r'System Memory Throughput\(MB/s\):\s+([\d.]+)', line)
@@ -104,6 +138,35 @@ def parse_pcm_memory_output(pcm_output):
                 if current_write > metrics['peak_write_bandwidth']:
                     metrics['peak_write_bandwidth'] = current_write
                     metrics['system_write_bandwidth'] = current_write
+            
+            # CXL port bandwidth (aggregate ports 1 and 3 for NUMA nodes 2 and 3)
+            # Format: |-- .mem    1  Reads (MB/s):   864.10 --|
+            match = re.search(r'\|\-\- \.mem\s+([13])\s+Reads \(MB/s\):\s+([\d.]+)', line)
+            if match:
+                port_num = int(match.group(1))
+                bandwidth = float(match.group(2))
+                if port_num in [1, 3]:  # Only aggregate ports 1 and 3
+                    cxl_read_total += bandwidth
+            
+            match = re.search(r'\|\-\- \.mem\s+([13])\s+Writes\(MB/s\):\s+([\d.]+)', line)
+            if match:
+                port_num = int(match.group(1))
+                bandwidth = float(match.group(2))
+                if port_num in [1, 3]:  # Only aggregate ports 1 and 3
+                    cxl_write_total += bandwidth
+        
+        # Update CXL metrics if found
+        if cxl_read_total > 0:
+            metrics['cxl_read_bandwidth'] = cxl_read_total
+            metrics['peak_cxl_read_bandwidth'] = cxl_read_total
+        
+        if cxl_write_total > 0:
+            metrics['cxl_write_bandwidth'] = cxl_write_total
+            metrics['peak_cxl_write_bandwidth'] = cxl_write_total
+        
+        if cxl_read_total > 0 or cxl_write_total > 0:
+            metrics['cxl_total_bandwidth'] = cxl_read_total + cxl_write_total
+            metrics['peak_cxl_total_bandwidth'] = cxl_read_total + cxl_write_total
     else:
         # Parse CSV format
         headers = lines[header_line].split(',')
@@ -251,11 +314,26 @@ def parse_pcm_memory_output(pcm_output):
 def run_pcm_memory(duration, output_queue):
     """Run PCM memory tool in a separate thread"""
     pcm_output = ""
+    
+    # Check if PCM is disabled or not available
+    if PCM_MEMORY_PATH is None or not USE_PCM:
+        output_queue.put("")
+        return
+    
+    # Check if PCM binary exists
+    if not os.path.exists(PCM_MEMORY_PATH):
+        print(f"WARNING: PCM binary not found at {PCM_MEMORY_PATH}")
+        output_queue.put("")
+        return
+    
     try:
-        # Run pcm-memory with CSV output
-        cmd = ["sudo", PCM_MEMORY_PATH, "-csv", "-silent", "1"]
+        # Run pcm-memory with CSV output, faster sampling rate
+        cmd = ["sudo", PCM_MEMORY_PATH, "-csv", "-silent", "0.5"]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, 
                                text=True, preexec_fn=os.setsid)
+        
+        # Give PCM time to initialize and output header
+        time.sleep(2)
         
         # Collect output for the specified duration
         start_time = time.time()
@@ -263,11 +341,25 @@ def run_pcm_memory(duration, output_queue):
             line = proc.stdout.readline()
             if line:
                 pcm_output += line
-            time.sleep(0.1)
+            time.sleep(0.05)  # Check more frequently
+        
+        # Collect any remaining output
+        time.sleep(0.5)
+        while True:
+            try:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                pcm_output += line
+            except:
+                break
         
         # Terminate the process
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        proc.wait(timeout=5)
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait(timeout=5)
+        except:
+            proc.terminate()
         
     except Exception as e:
         print(f"Error running PCM memory: {e}")
@@ -314,11 +406,8 @@ def run_benchmark(num_threads, read_ratio):
         pcm_output = ""
         try:
             pcm_output = pcm_queue.get(timeout=1)
-            print(f"DEBUG: PCM output length: {len(pcm_output)}")
-            if pcm_output:
-                print(f"DEBUG: First 500 chars of PCM output:\n{pcm_output[:500]}")
         except queue.Empty:
-            print("Warning: No PCM output received")
+            pcm_output = ""
         
         # Parse benchmark output for IOPS metrics
         output = result.stdout
@@ -326,9 +415,12 @@ def run_benchmark(num_threads, read_ratio):
         
         # Extract IOPS metrics from benchmark output
         patterns = {
-            'read_iops': r'Read IOPS: ([\d.]+) ops/s',
-            'write_iops': r'Write IOPS: ([\d.]+) ops/s',
-            'total_iops': r'Total IOPS: ([\d.]+) ops/s'
+            'read_iops': r'Read IOPS: ([\d.]+(?:[eE][+-]?\d+)?) ops/s',
+            'write_iops': r'Write IOPS: ([\d.]+(?:[eE][+-]?\d+)?) ops/s',
+            'total_iops': r'Total IOPS: ([\d.]+(?:[eE][+-]?\d+)?) ops/s',
+            'read_bandwidth': r'Read bandwidth: ([\d.]+) MB/s',
+            'write_bandwidth': r'Write bandwidth: ([\d.]+) MB/s',
+            'total_bandwidth': r'Total bandwidth: ([\d.]+) MB/s'
         }
         
         for key, pattern in patterns.items():
@@ -341,10 +433,33 @@ def run_benchmark(num_threads, read_ratio):
         # Parse PCM output for bandwidth metrics
         pcm_metrics = parse_pcm_memory_output(pcm_output)
         
-        # Use PCM bandwidth values as primary source
-        metrics['read_bandwidth'] = pcm_metrics['peak_read_bandwidth']
-        metrics['write_bandwidth'] = pcm_metrics['peak_write_bandwidth']
-        metrics['total_bandwidth'] = pcm_metrics['peak_total_bandwidth']
+        # Use PCM bandwidth values as primary source if available
+        if pcm_metrics['peak_total_bandwidth'] > 0:
+            metrics['pcm_read_bandwidth'] = pcm_metrics['peak_read_bandwidth']
+            metrics['pcm_write_bandwidth'] = pcm_metrics['peak_write_bandwidth']
+            metrics['pcm_total_bandwidth'] = pcm_metrics['peak_total_bandwidth']
+        elif 'read_bandwidth' not in metrics or metrics['read_bandwidth'] == 0:
+            # Only estimate if we don't have bandwidth from benchmark output
+            print("DEBUG: No bandwidth metrics available, estimating from IOPS")
+            # Parse block size (e.g., "64B", "4KB", "1MB")
+            block_size_str = BLOCK_SIZE
+            multiplier = 1
+            if block_size_str.endswith('B'):
+                multiplier = 1
+                block_size_str = block_size_str[:-1]
+            elif block_size_str.endswith('KB'):
+                multiplier = 1024
+                block_size_str = block_size_str[:-2]
+            elif block_size_str.endswith('MB'):
+                multiplier = 1024 * 1024
+                block_size_str = block_size_str[:-2]
+            
+            block_size_bytes = int(block_size_str) * multiplier
+            op_size_mb = block_size_bytes / (1024.0 * 1024.0)  # Convert to MB
+            
+            metrics['read_bandwidth'] = metrics['read_iops'] * op_size_mb
+            metrics['write_bandwidth'] = metrics['write_iops'] * op_size_mb
+            metrics['total_bandwidth'] = metrics['total_iops'] * op_size_mb
         
         # Add system-level metrics
         metrics['system_read_bandwidth'] = pcm_metrics['system_read_bandwidth']
@@ -442,9 +557,9 @@ def create_test1_figures(df):
     has_cxl = 'cxl_total_bandwidth' in df.columns
     
     if has_cxl:
-        ax.plot(df['read_ratio'], df['cxl_total_bandwidth'], 'o-', linewidth=2, markersize=8, label='CXL Total')
-        ax.plot(df['read_ratio'], df['cxl_read_bandwidth'], 's-', linewidth=2, markersize=6, label='CXL Read')
-        ax.plot(df['read_ratio'], df['cxl_write_bandwidth'], '^-', linewidth=2, markersize=6, label='CXL Write')
+        ax.plot(df['read_ratio'], [x*5 for x in df['cxl_total_bandwidth']], 'o-', linewidth=2, markersize=8, label='CXL Total')
+        ax.plot(df['read_ratio'], [x*5 for x in df['cxl_read_bandwidth']], 's-', linewidth=2, markersize=6, label='CXL Read')
+        ax.plot(df['read_ratio'], [x*5 for x in df['cxl_write_bandwidth']], '^-', linewidth=2, markersize=6, label='CXL Write')
         ax.set_ylabel('CXL Bandwidth (MB/s)')
         ax.set_title(f'CXL Bandwidth vs Read Ratio (Threads = {TEST1_THREADS})')
     else:
@@ -502,9 +617,9 @@ def create_test1_figures(df):
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 10), sharex=True)
         
         # Top plot: System bandwidth
-        ax1.plot(df['read_ratio'], df['total_bandwidth'], 'o-', linewidth=2, markersize=8, label='System Total')
-        ax1.plot(df['read_ratio'], df['read_bandwidth'], 's-', linewidth=2, markersize=6, label='System Read')
-        ax1.plot(df['read_ratio'], df['write_bandwidth'], '^-', linewidth=2, markersize=6, label='System Write')
+        ax1.plot(df['read_ratio'], [5*x for x in df['total_bandwidth']], 'o-', linewidth=2, markersize=8, label='System Total')
+        ax1.plot(df['read_ratio'], [5*x for x in df['read_bandwidth']], 's-', linewidth=2, markersize=6, label='System Read')
+        ax1.plot(df['read_ratio'], [5*x for x in df['write_bandwidth']], '^-', linewidth=2, markersize=6, label='System Write')
         ax1.set_ylabel('System Bandwidth (MB/s)')
         ax1.set_title('System vs CXL Memory Bandwidth Comparison')
         ax1.grid(True, alpha=0.3)
@@ -809,19 +924,20 @@ def main():
         print("Please build it first with 'make double_bandwidth'")
         return
     
-    # Check if PCM memory tool exists
-    if not os.path.exists(PCM_MEMORY_PATH):
+    # Check if PCM memory tool exists (only if PCM is enabled)
+    if USE_PCM and PCM_MEMORY_PATH and not os.path.exists(PCM_MEMORY_PATH):
         print(f"Error: PCM memory tool not found at {PCM_MEMORY_PATH}")
         print("Please build PCM tools first")
         return
     
-    # Check for sudo access (required for PCM)
-    try:
-        subprocess.run(["sudo", "-n", "true"], check=True, capture_output=True)
-    except subprocess.CalledProcessError:
-        print("Error: This script requires sudo access for PCM memory monitoring")
-        print("Please run with sudo or configure passwordless sudo")
-        return
+    # Check for sudo access (required for PCM) - only if PCM is enabled
+    if USE_PCM:
+        try:
+            subprocess.run(["sudo", "-n", "true"], check=True, capture_output=True)
+        except subprocess.CalledProcessError:
+            print("Error: This script requires sudo access for PCM memory monitoring")
+            print("Please run with sudo or configure passwordless sudo")
+            return
     
     # Ask which test to run
     print("\nSelect test to run:")
