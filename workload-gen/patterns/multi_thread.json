@@ -1,0 +1,17 @@
+{
+  "name": "multi_thread_test",
+  "operations": [
+    {"op": "read", "addr": 0, "size": 4096, "thread": 0},
+    {"op": "read", "addr": 1048576, "size": 4096, "thread": 1},
+    {"op": "read", "addr": 2097152, "size": 4096, "thread": 2},
+    {"op": "read", "addr": 3145728, "size": 4096, "thread": 3},
+    {"op": "write", "addr": 4096, "size": 4096, "thread": 0},
+    {"op": "write", "addr": 1052672, "size": 4096, "thread": 1},
+    {"op": "write", "addr": 2101248, "size": 4096, "thread": 2},
+    {"op": "write", "addr": 3149824, "size": 4096, "thread": 3},
+    {"op": "cpu", "cycles": 5000, "thread": 0},
+    {"op": "cpu", "cycles": 7500, "thread": 1},
+    {"op": "cpu", "cycles": 10000, "thread": 2},
+    {"op": "cpu", "cycles": 12500, "thread": 3}
+  ]
+} 

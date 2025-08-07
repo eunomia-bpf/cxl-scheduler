@@ -1,0 +1,12 @@
+{
+  "name": "mixed_workload",
+  "workload_type": "mixed",
+  "params": {
+    "block_size": 4096,
+    "read_ratio": 0.7,
+    "operations": 1500,
+    "threads": 6,
+    "cpu_ratio": 0.3,
+    "memory_ratio": 0.7
+  }
+} 

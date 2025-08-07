@@ -177,7 +177,7 @@ impl MetricsCollector {
         let mut stats = self.stats.lock().unwrap();
         let thread_stats = &mut stats.thread_stats[thread_id];
         
-        thread_stats.thread_id = thread_id;
+        thread_stats.thread_id = thread_id as u32;
         thread_stats.operations_completed += 1;
         
         let latency_ns = latency.as_nanos() as u64;
@@ -190,15 +190,18 @@ impl MetricsCollector {
             thread_stats.max_latency_ns = latency_ns;
         }
         
-        match op.op_type {
-            OpType::Read => {
-                thread_stats.bytes_read += op.size.unwrap_or(0) as u64;
+        match op {
+            Operation::Read { size, .. } => {
+                thread_stats.bytes_read += *size;
             },
-            OpType::Write => {
-                thread_stats.bytes_written += op.size.unwrap_or(0) as u64;
+            Operation::Write { size, .. } => {
+                thread_stats.bytes_written += *size;
             },
-            OpType::Cpu => {
-                thread_stats.cpu_cycles_executed += op.cpu_cycles.unwrap_or(0);
+            Operation::Cpu { cycles, .. } => {
+                thread_stats.cpu_cycles_executed += *cycles;
+            },
+            Operation::Gpu { .. } => {
+                // GPU operations don't affect these stats directly
             },
         }
     }
@@ -231,88 +234,102 @@ impl MetricsCollector {
 pub struct PatternExecutor {
     memory: Arc<MemoryManager>,
     metrics: MetricsCollector,
-    pattern: PatternSpec,
+    pattern: Pattern,
 }
 
 impl PatternExecutor {
-    pub fn new(pattern: PatternSpec) -> Result<Self> {
-        let memory = if let Some(device_path) = &pattern.device_path {
-            Arc::new(MemoryManager::new_device_memory(device_path, pattern.memory_size, pattern.use_mmap)?)
-        } else {
-            Arc::new(MemoryManager::new_system_memory(pattern.memory_size)?)
-        };
+    pub fn new(pattern: Pattern) -> Result<Self> {
+        // Calculate required memory size based on pattern operations
+        let memory_size = Self::calculate_memory_size(&pattern);
         
-        let metrics = MetricsCollector::new(pattern.num_threads);
+        let memory = Arc::new(MemoryManager::new_system_memory(memory_size)?);
+        
+        // Count unique threads in pattern
+        let num_threads = Self::count_threads(&pattern);
+        let metrics = MetricsCollector::new(num_threads);
         
         Ok(Self { memory, metrics, pattern })
+    }
+    
+    fn calculate_memory_size(pattern: &Pattern) -> u64 {
+        let mut max_addr = 0u64;
+        for op in &pattern.operations {
+            match op {
+                Operation::Read { addr, size, .. } | Operation::Write { addr, size, .. } => {
+                    max_addr = max_addr.max(addr + size);
+                }
+                _ => {}
+            }
+        }
+        // Add some buffer space
+        (max_addr + 1024 * 1024).max(1024 * 1024 * 1024) // At least 1GB
+    }
+    
+    fn count_threads(pattern: &Pattern) -> usize {
+        let mut max_thread = 0u32;
+        for op in &pattern.operations {
+            let thread = match op {
+                Operation::Read { thread, .. } |
+                Operation::Write { thread, .. } |
+                Operation::Cpu { thread, .. } |
+                Operation::Gpu { thread, .. } => *thread,
+            };
+            max_thread = max_thread.max(thread);
+        }
+        (max_thread + 1) as usize
     }
     
     pub fn execute(&self) -> Result<ExecutionResults> {
         let pattern = &self.pattern;
         println!("Executing pattern: {}", pattern.name);
-        println!("Thread patterns: {}", pattern.thread_patterns.len());
-        println!("Threads: {}", pattern.num_threads);
+        println!("Operations: {}", pattern.operations.len());
+        
+        let num_threads = Self::count_threads(pattern);
+        println!("Threads: {}", num_threads);
         
         let start_time = Instant::now();
         
+        // Group operations by thread
+        let mut thread_operations: std::collections::HashMap<u32, Vec<&Operation>> = std::collections::HashMap::new();
+        for op in &pattern.operations {
+            let thread = match op {
+                Operation::Read { thread, .. } |
+                Operation::Write { thread, .. } |
+                Operation::Cpu { thread, .. } |
+                Operation::Gpu { thread, .. } => *thread,
+            };
+            thread_operations.entry(thread).or_insert_with(Vec::new).push(op);
+        }
+        
         // Spawn worker threads
         let mut handles = Vec::new();
-        for thread_pattern in &pattern.thread_patterns {
-            let thread_pattern = thread_pattern.clone();
+        for (thread_id, operations) in thread_operations {
+            let operations = operations.into_iter().cloned().collect::<Vec<_>>();
             let memory = Arc::clone(&self.memory);
             let metrics = self.metrics.clone();
             
             let handle = thread::spawn(move || {
-                let thread_id = thread_pattern.thread_id;
-                let working_set_base = thread_pattern.working_set_base.unwrap_or(0);
-                let working_set_size = thread_pattern.working_set_size.unwrap_or(u64::MAX);
-                
-                // Repeat pattern if specified
-                let repeat_count = thread_pattern.repeat_pattern.unwrap_or(1);
-                
-                for _repeat in 0..repeat_count {
-                    for op in &thread_pattern.operations {
-                        let iterations = op.iterations.unwrap_or(1);
-                        let mut current_address = working_set_base + op.address.unwrap_or(0);
-                        
-                        for _iter in 0..iterations {
-                            // Execute operation
-                            let latency = match op.op_type {
-                                OpType::Read => {
-                                    let size = op.size.unwrap_or(4096);
-                                    // Ensure address is within working set
-                                    if current_address + size as u64 > working_set_base + working_set_size {
-                                        current_address = working_set_base;
-                                    }
-                                    memory.execute_read(current_address, size)
-                                },
-                                OpType::Write => {
-                                    let size = op.size.unwrap_or(4096);
-                                    // Ensure address is within working set
-                                    if current_address + size as u64 > working_set_base + working_set_size {
-                                        current_address = working_set_base;
-                                    }
-                                    memory.execute_write(current_address, size)
-                                },
-                                OpType::Cpu => {
-                                    memory.execute_cpu(op.cpu_cycles.unwrap_or(1000))
-                                },
-                            };
-                            
-                            if let Ok(latency) = latency {
-                                metrics.record_operation(thread_id, &op, latency);
-                            }
-                            
-                            // Update address with stride
-                            if let Some(stride) = op.stride {
-                                current_address += stride;
-                            }
-                            
-                            // Think time
-                            if let Some(think_time_ns) = op.think_time_ns {
-                                thread::sleep(Duration::from_nanos(think_time_ns));
-                            }
-                        }
+                for op in operations {
+                    // Execute operation
+                    let latency = match &op {
+                        Operation::Read { addr, size, .. } => {
+                            memory.execute_read(*addr, *size as usize)
+                        },
+                        Operation::Write { addr, size, .. } => {
+                            memory.execute_write(*addr, *size as usize)
+                        },
+                        Operation::Cpu { cycles, .. } => {
+                            memory.execute_cpu(*cycles)
+                        },
+                        Operation::Gpu { .. } => {
+                            // Mock GPU execution
+                            thread::sleep(Duration::from_millis(1));
+                            Ok(Duration::from_millis(1))
+                        },
+                    };
+                    
+                    if let Ok(latency) = latency {
+                        metrics.record_operation(thread_id as usize, &op, latency);
                     }
                 }
             });

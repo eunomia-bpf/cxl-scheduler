@@ -1,0 +1,11 @@
+{
+  "name": "random_access",
+  "workload_type": "random",
+  "params": {
+    "block_size": 4096,
+    "read_ratio": 0.6,
+    "operations": 800,
+    "threads": 2,
+    "address_range": 1073741824
+  }
+} 

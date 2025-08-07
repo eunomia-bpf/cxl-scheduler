@@ -1,13 +1,11 @@
 {
   "name": "database_oltp",
-  "memory_size": "2GB",
-  "duration_seconds": 60,
-  "num_threads": 8,
-  "workload_type": "Database",
+  "workload_type": "database",
   "params": {
     "block_size": 8192,
     "read_ratio": 0.9,
-    "iterations": 2000,
+    "operations": 2000,
+    "threads": 8,
     "locality_factor": 0.3,
     "cache_size": 134217728
   }

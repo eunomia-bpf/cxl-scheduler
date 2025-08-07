@@ -1,0 +1,6 @@
+{
+  "duration_seconds": 10,
+  "rate_limit": null,
+  "warmup_seconds": 2,
+  "metrics_interval": 1000
+} 

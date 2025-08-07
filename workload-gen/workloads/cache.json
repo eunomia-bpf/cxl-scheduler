@@ -1,0 +1,12 @@
+{
+  "name": "cache_simulation",
+  "workload_type": "cache",
+  "params": {
+    "block_size": 64,
+    "read_ratio": 0.75,
+    "operations": 2000,
+    "threads": 8,
+    "cache_line_size": 64,
+    "working_set": 65536
+  }
+} 

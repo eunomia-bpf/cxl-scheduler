@@ -15,33 +15,267 @@ import os
 import re
 from datetime import datetime
 import time
+import threading
+import queue
+import signal
 
 # Configuration
-# Test 1: Fixed thread count (1000), varying read ratios
-TEST1_THREADS = 1000
+# Test 1: Fixed thread count (100), varying read ratios
+TEST1_THREADS = 100
 TEST1_READ_RATIOS = np.arange(0.05, 1.0, 0.05)  # 0.05 to 0.95
 
 # Test 2: Fixed read ratio (0.5), varying thread counts
 TEST2_THREAD_NUMBERS = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1000]
 TEST2_READ_RATIO = 0.5
 
-DURATION = 5  # seconds per test
-BLOCK_SIZE = 64  # 64B
-BUFFER_SIZE = 8*1024*1024*1024  # 8GB
+DURATION = 30  # seconds per test
+BLOCK_SIZE = 128  # 64B
+BUFFER_SIZE = 10*1024*1024*1024  # 8GB
 DEVICE = ""  # Empty for mmap mode
-USE_MMAP = True  # Use memory mapping instead of device access
+USE_MMAP = False  # Use memory mapping instead of device access
 
 # Output directories
 RESULTS_DIR = "benchmark_results"
 FIGURES_DIR = "figures"
+
+# PCM tool path
+PCM_MEMORY_PATH = "/root/cxl-scheduler/pcm/build/bin/pcm-memory"
 
 def ensure_dirs():
     """Create necessary directories"""
     os.makedirs(RESULTS_DIR, exist_ok=True)
     os.makedirs(FIGURES_DIR, exist_ok=True)
 
+def parse_pcm_memory_output(pcm_output):
+    """Parse PCM memory output to extract bandwidth metrics"""
+    metrics = {
+        'system_read_bandwidth': 0.0,
+        'system_write_bandwidth': 0.0,
+        'system_total_bandwidth': 0.0,
+        'peak_read_bandwidth': 0.0,
+        'peak_write_bandwidth': 0.0,
+        'peak_total_bandwidth': 0.0,
+        'cxl_read_bandwidth': 0.0,
+        'cxl_write_bandwidth': 0.0,
+        'cxl_total_bandwidth': 0.0,
+        'peak_cxl_read_bandwidth': 0.0,
+        'peak_cxl_write_bandwidth': 0.0,
+        'peak_cxl_total_bandwidth': 0.0
+    }
+    
+    print(f"DEBUG: parse_pcm_memory_output called with {len(pcm_output)} chars")
+    
+    # Parse PCM CSV output
+    lines = pcm_output.strip().split('\n')
+    print(f"DEBUG: Found {len(lines)} lines in PCM output")
+    
+    # Find the header line - look for the one with "Date,Time" and bandwidth columns
+    header_line = None
+    for i, line in enumerate(lines):
+        if 'Date,Time' in line and ('Mem Read (MB/s)' in line or 'Mem Write (MB/s)' in line):
+            header_line = i
+            print(f"DEBUG: Found header line at index {i}: {line[:200]}...")
+            break
+    
+    if header_line is None:
+        print("DEBUG: No header line found in PCM output")
+        # Try non-CSV format parsing
+        for line in lines:
+            # System total bandwidth
+            match = re.search(r'System Memory Throughput\(MB/s\):\s+([\d.]+)', line)
+            if match:
+                current_total = float(match.group(1))
+                if current_total > metrics['peak_total_bandwidth']:
+                    metrics['peak_total_bandwidth'] = current_total
+                    metrics['system_total_bandwidth'] = current_total
+            
+            # System read bandwidth
+            match = re.search(r'System Read Throughput\(MB/s\):\s+([\d.]+)', line)
+            if match:
+                current_read = float(match.group(1))
+                if current_read > metrics['peak_read_bandwidth']:
+                    metrics['peak_read_bandwidth'] = current_read
+                    metrics['system_read_bandwidth'] = current_read
+            
+            # System write bandwidth
+            match = re.search(r'System Write Throughput\(MB/s\):\s+([\d.]+)', line)
+            if match:
+                current_write = float(match.group(1))
+                if current_write > metrics['peak_write_bandwidth']:
+                    metrics['peak_write_bandwidth'] = current_write
+                    metrics['system_write_bandwidth'] = current_write
+    else:
+        # Parse CSV format
+        headers = lines[header_line].split(',')
+        print(f"DEBUG: Headers count: {len(headers)}")
+        
+        # Find column indices - look for the actual column names in PCM output
+        total_idx = None
+        read_idx = None
+        write_idx = None
+        cxl_read_indices = []
+        cxl_write_indices = []
+        
+        for i, header in enumerate(headers):
+            header = header.strip()
+            # Look for the actual column names from PCM
+            if 'Mem Read (MB/s)' in header:
+                read_idx = i
+                print(f"DEBUG: Found read index at column {i}: {header}")
+            elif 'Mem Write (MB/s)' in header:
+                write_idx = i
+                print(f"DEBUG: Found write index at column {i}: {header}")
+            elif 'Memory (MB/s)' in header or 'Mem (MB/s)' in header:
+                # Sometimes total memory bandwidth has different names
+                total_idx = i
+                print(f"DEBUG: Found total index at column {i}: {header}")
+            # Look for CXL memory columns
+            elif 'CXL.mem_' in header and 'Read' in header:
+                cxl_read_indices.append(i)
+                print(f"DEBUG: Found CXL read index at column {i}: {header}")
+            elif 'CXL.mem_' in header and 'Write' in header:
+                cxl_write_indices.append(i)
+                print(f"DEBUG: Found CXL write index at column {i}: {header}")
+        
+        print(f"DEBUG: Column indices - read: {read_idx}, write: {write_idx}, total: {total_idx}")
+        print(f"DEBUG: CXL indices - read: {cxl_read_indices}, write: {cxl_write_indices}")
+        
+        # Parse data lines
+        data_lines_parsed = 0
+        for line_num, line in enumerate(lines[header_line + 1:]):
+            if not line.strip():
+                continue
+            
+            values = line.split(',')
+            
+            # Skip if not enough values
+            max_idx = max(filter(lambda x: x is not None, [total_idx, read_idx, write_idx] + [0]))
+            if len(values) <= max_idx:
+                continue
+            
+            try:
+                # Skip non-numeric rows
+                if not any(char.isdigit() for char in line):
+                    continue
+                    
+                data_lines_parsed += 1
+                
+                if read_idx is not None and read_idx < len(values):
+                    value = values[read_idx].strip()
+                    if value and value != '-':
+                        current_read = float(value)
+                        if current_read > metrics['peak_read_bandwidth']:
+                            metrics['peak_read_bandwidth'] = current_read
+                            metrics['system_read_bandwidth'] = current_read
+                
+                if write_idx is not None and write_idx < len(values):
+                    value = values[write_idx].strip()
+                    if value and value != '-':
+                        current_write = float(value)
+                        if current_write > metrics['peak_write_bandwidth']:
+                            metrics['peak_write_bandwidth'] = current_write
+                            metrics['system_write_bandwidth'] = current_write
+                
+                # Calculate total if not directly available
+                if total_idx is not None and total_idx < len(values):
+                    value = values[total_idx].strip()
+                    if value and value != '-':
+                        current_total = float(value)
+                        if current_total > metrics['peak_total_bandwidth']:
+                            metrics['peak_total_bandwidth'] = current_total
+                            metrics['system_total_bandwidth'] = current_total
+                else:
+                    # Calculate total from read + write
+                    current_total = metrics['system_read_bandwidth'] + metrics['system_write_bandwidth']
+                    if current_total > metrics['peak_total_bandwidth']:
+                        metrics['peak_total_bandwidth'] = current_total
+                        metrics['system_total_bandwidth'] = current_total
+                
+                # Parse CXL bandwidth
+                current_cxl_read = 0.0
+                current_cxl_write = 0.0
+                
+                # Sum all CXL read ports
+                for idx in cxl_read_indices:
+                    if idx < len(values):
+                        value = values[idx].strip()
+                        if value and value != '-' and value != '0.00':
+                            try:
+                                current_cxl_read += float(value)
+                            except ValueError:
+                                pass
+                
+                # Sum all CXL write ports
+                for idx in cxl_write_indices:
+                    if idx < len(values):
+                        value = values[idx].strip()
+                        if value and value != '-' and value != '0.00':
+                            try:
+                                current_cxl_write += float(value)
+                            except ValueError:
+                                pass
+                
+                # Update CXL metrics if we found any CXL traffic
+                if current_cxl_read > 0 or current_cxl_write > 0:
+                    if current_cxl_read > metrics['peak_cxl_read_bandwidth']:
+                        metrics['peak_cxl_read_bandwidth'] = current_cxl_read
+                        metrics['cxl_read_bandwidth'] = current_cxl_read
+                    
+                    if current_cxl_write > metrics['peak_cxl_write_bandwidth']:
+                        metrics['peak_cxl_write_bandwidth'] = current_cxl_write
+                        metrics['cxl_write_bandwidth'] = current_cxl_write
+                    
+                    current_cxl_total = current_cxl_read + current_cxl_write
+                    if current_cxl_total > metrics['peak_cxl_total_bandwidth']:
+                        metrics['peak_cxl_total_bandwidth'] = current_cxl_total
+                        metrics['cxl_total_bandwidth'] = current_cxl_total
+                        
+            except (ValueError, IndexError) as e:
+                # Only print first few errors to avoid spam
+                if data_lines_parsed < 5:
+                    print(f"DEBUG: Error parsing line {line_num}: {e}")
+                continue
+        
+        print(f"DEBUG: Parsed {data_lines_parsed} data lines")
+        
+        # If we still don't have total bandwidth, calculate it
+        if metrics['system_total_bandwidth'] == 0:
+            metrics['system_total_bandwidth'] = metrics['system_read_bandwidth'] + metrics['system_write_bandwidth']
+            metrics['peak_total_bandwidth'] = metrics['peak_read_bandwidth'] + metrics['peak_write_bandwidth']
+    
+    print(f"DEBUG: Final metrics - System Read: {metrics['system_read_bandwidth']:.2f}, System Write: {metrics['system_write_bandwidth']:.2f}, System Total: {metrics['system_total_bandwidth']:.2f}")
+    print(f"DEBUG: CXL metrics - CXL Read: {metrics['cxl_read_bandwidth']:.2f}, CXL Write: {metrics['cxl_write_bandwidth']:.2f}, CXL Total: {metrics['cxl_total_bandwidth']:.2f}")
+    
+    return metrics
+
+def run_pcm_memory(duration, output_queue):
+    """Run PCM memory tool in a separate thread"""
+    pcm_output = ""
+    try:
+        # Run pcm-memory with CSV output
+        cmd = ["sudo", PCM_MEMORY_PATH, "-csv", "-silent", "1"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, 
+                               text=True, preexec_fn=os.setsid)
+        
+        # Collect output for the specified duration
+        start_time = time.time()
+        while time.time() - start_time < duration:
+            line = proc.stdout.readline()
+            if line:
+                pcm_output += line
+            time.sleep(0.1)
+        
+        # Terminate the process
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        proc.wait(timeout=5)
+        
+    except Exception as e:
+        print(f"Error running PCM memory: {e}")
+    
+    output_queue.put(pcm_output)
+
 def run_benchmark(num_threads, read_ratio):
-    """Run double_bandwidth with specific parameters"""
+    """Run double_bandwidth with PCM monitoring"""
     cmd = [
         "./double_bandwidth",
         "-t", str(num_threads),
@@ -58,20 +292,40 @@ def run_benchmark(num_threads, read_ratio):
         cmd.extend(["-D", DEVICE])
     
     try:
+        # Start PCM memory monitoring in a separate thread
+        pcm_queue = queue.Queue()
+        pcm_thread = threading.Thread(target=run_pcm_memory, args=(DURATION + 2, pcm_queue))
+        pcm_thread.start()
+        
+        # Give PCM a moment to start
+        time.sleep(1)
+        
+        # Run the benchmark
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=DURATION+30)
+        
+        # Wait for PCM thread to complete
+        pcm_thread.join(timeout=10)
+        
         if result.returncode != 0:
             print(f"Error running benchmark: {result.stderr}")
             return None
         
-        # Parse output
+        # Get PCM output
+        pcm_output = ""
+        try:
+            pcm_output = pcm_queue.get(timeout=1)
+            print(f"DEBUG: PCM output length: {len(pcm_output)}")
+            if pcm_output:
+                print(f"DEBUG: First 500 chars of PCM output:\n{pcm_output[:500]}")
+        except queue.Empty:
+            print("Warning: No PCM output received")
+        
+        # Parse benchmark output for IOPS metrics
         output = result.stdout
         metrics = {}
         
-        # Extract metrics using regex
+        # Extract IOPS metrics from benchmark output
         patterns = {
-            'read_bandwidth': r'Read bandwidth: ([\d.]+) MB/s',
-            'write_bandwidth': r'Write bandwidth: ([\d.]+) MB/s',
-            'total_bandwidth': r'Total bandwidth: ([\d.]+) MB/s',
             'read_iops': r'Read IOPS: ([\d.]+) ops/s',
             'write_iops': r'Write IOPS: ([\d.]+) ops/s',
             'total_iops': r'Total IOPS: ([\d.]+) ops/s'
@@ -83,6 +337,24 @@ def run_benchmark(num_threads, read_ratio):
                 metrics[key] = float(match.group(1))
             else:
                 metrics[key] = 0.0
+        
+        # Parse PCM output for bandwidth metrics
+        pcm_metrics = parse_pcm_memory_output(pcm_output)
+        
+        # Use PCM bandwidth values as primary source
+        metrics['read_bandwidth'] = pcm_metrics['peak_read_bandwidth']
+        metrics['write_bandwidth'] = pcm_metrics['peak_write_bandwidth']
+        metrics['total_bandwidth'] = pcm_metrics['peak_total_bandwidth']
+        
+        # Add system-level metrics
+        metrics['system_read_bandwidth'] = pcm_metrics['system_read_bandwidth']
+        metrics['system_write_bandwidth'] = pcm_metrics['system_write_bandwidth']
+        metrics['system_total_bandwidth'] = pcm_metrics['system_total_bandwidth']
+        
+        # Add CXL-specific metrics
+        metrics['cxl_read_bandwidth'] = pcm_metrics['cxl_read_bandwidth']
+        metrics['cxl_write_bandwidth'] = pcm_metrics['cxl_write_bandwidth']
+        metrics['cxl_total_bandwidth'] = pcm_metrics['cxl_total_bandwidth']
         
         return metrics
         
@@ -163,14 +435,27 @@ def create_test1_figures(df):
     plt.rcParams['figure.figsize'] = (12, 8)
     plt.rcParams['font.size'] = 12
     
-    # 1. Line plot of bandwidth vs read ratio
+    # 1. Line plot of CXL bandwidth vs read ratio
     fig, ax = plt.subplots(figsize=(12, 8))
-    ax.plot(df['read_ratio'], df['total_bandwidth'], 'o-', linewidth=2, markersize=8, label='Total')
-    ax.plot(df['read_ratio'], df['read_bandwidth'], 's-', linewidth=2, markersize=6, label='Read')
-    ax.plot(df['read_ratio'], df['write_bandwidth'], '^-', linewidth=2, markersize=6, label='Write')
+    
+    # Check if CXL columns exist
+    has_cxl = 'cxl_total_bandwidth' in df.columns
+    
+    if has_cxl:
+        ax.plot(df['read_ratio'], df['cxl_total_bandwidth'], 'o-', linewidth=2, markersize=8, label='CXL Total')
+        ax.plot(df['read_ratio'], df['cxl_read_bandwidth'], 's-', linewidth=2, markersize=6, label='CXL Read')
+        ax.plot(df['read_ratio'], df['cxl_write_bandwidth'], '^-', linewidth=2, markersize=6, label='CXL Write')
+        ax.set_ylabel('CXL Bandwidth (MB/s)')
+        ax.set_title(f'CXL Bandwidth vs Read Ratio (Threads = {TEST1_THREADS})')
+    else:
+        # Fallback to system bandwidth if CXL data not available
+        ax.plot(df['read_ratio'], df['total_bandwidth'], 'o-', linewidth=2, markersize=8, label='Total')
+        ax.plot(df['read_ratio'], df['read_bandwidth'], 's-', linewidth=2, markersize=6, label='Read')
+        ax.plot(df['read_ratio'], df['write_bandwidth'], '^-', linewidth=2, markersize=6, label='Write')
+        ax.set_ylabel('Bandwidth (MB/s)')
+        ax.set_title(f'System Bandwidth vs Read Ratio (Threads = {TEST1_THREADS})')
+    
     ax.set_xlabel('Read Ratio')
-    ax.set_ylabel('Bandwidth (MB/s)')
-    ax.set_title(f'Bandwidth vs Read Ratio (Threads = {TEST1_THREADS})')
     ax.grid(True, alpha=0.3)
     ax.legend()
     plt.tight_layout()
@@ -193,16 +478,50 @@ def create_test1_figures(df):
     
     # 3. Stacked area plot
     fig, ax = plt.subplots(figsize=(12, 8))
-    ax.fill_between(df['read_ratio'], 0, df['read_bandwidth'], alpha=0.7, label='Read Bandwidth')
-    ax.fill_between(df['read_ratio'], df['read_bandwidth'], df['total_bandwidth'], alpha=0.7, label='Write Bandwidth')
+    
+    if has_cxl:
+        ax.fill_between(df['read_ratio'], 0, df['cxl_read_bandwidth'], alpha=0.7, label='CXL Read Bandwidth')
+        ax.fill_between(df['read_ratio'], df['cxl_read_bandwidth'], df['cxl_total_bandwidth'], alpha=0.7, label='CXL Write Bandwidth')
+        ax.set_ylabel('CXL Bandwidth (MB/s)')
+        ax.set_title(f'CXL Read/Write Bandwidth Distribution (Threads = {TEST1_THREADS})')
+    else:
+        ax.fill_between(df['read_ratio'], 0, df['read_bandwidth'], alpha=0.7, label='Read Bandwidth')
+        ax.fill_between(df['read_ratio'], df['read_bandwidth'], df['total_bandwidth'], alpha=0.7, label='Write Bandwidth')
+        ax.set_ylabel('Bandwidth (MB/s)')
+        ax.set_title(f'Read/Write Bandwidth Distribution (Threads = {TEST1_THREADS})')
+    
     ax.set_xlabel('Read Ratio')
-    ax.set_ylabel('Bandwidth (MB/s)')
-    ax.set_title(f'Read/Write Bandwidth Distribution (Threads = {TEST1_THREADS})')
     ax.legend()
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
     plt.savefig(os.path.join(FIGURES_DIR, 'test1_bandwidth_stacked.png'), dpi=300)
     plt.close()
+    
+    # 4. Comparison plot: CXL vs System bandwidth (if CXL data available)
+    if has_cxl:
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 10), sharex=True)
+        
+        # Top plot: System bandwidth
+        ax1.plot(df['read_ratio'], df['total_bandwidth'], 'o-', linewidth=2, markersize=8, label='System Total')
+        ax1.plot(df['read_ratio'], df['read_bandwidth'], 's-', linewidth=2, markersize=6, label='System Read')
+        ax1.plot(df['read_ratio'], df['write_bandwidth'], '^-', linewidth=2, markersize=6, label='System Write')
+        ax1.set_ylabel('System Bandwidth (MB/s)')
+        ax1.set_title('System vs CXL Memory Bandwidth Comparison')
+        ax1.grid(True, alpha=0.3)
+        ax1.legend()
+        
+        # Bottom plot: CXL bandwidth
+        ax2.plot(df['read_ratio'], df['cxl_total_bandwidth'], 'o-', linewidth=2, markersize=8, label='CXL Total', color='darkred')
+        ax2.plot(df['read_ratio'], df['cxl_read_bandwidth'], 's-', linewidth=2, markersize=6, label='CXL Read', color='darkgreen')
+        ax2.plot(df['read_ratio'], df['cxl_write_bandwidth'], '^-', linewidth=2, markersize=6, label='CXL Write', color='darkblue')
+        ax2.set_xlabel('Read Ratio')
+        ax2.set_ylabel('CXL Bandwidth (MB/s)')
+        ax2.grid(True, alpha=0.3)
+        ax2.legend()
+        
+        plt.tight_layout()
+        plt.savefig(os.path.join(FIGURES_DIR, 'test1_cxl_vs_system_comparison.png'), dpi=300)
+        plt.close()
 
 def create_test2_figures(df):
     """Create visualization figures for Test 2 (fixed read ratio, varying threads)"""
@@ -212,14 +531,26 @@ def create_test2_figures(df):
     plt.rcParams['figure.figsize'] = (12, 8)
     plt.rcParams['font.size'] = 12
     
-    # 1. Line plot of bandwidth vs threads
+    # Check if CXL columns exist
+    has_cxl = 'cxl_total_bandwidth' in df.columns
+    
+    # 1. Line plot of CXL bandwidth vs threads
     fig, ax = plt.subplots(figsize=(12, 8))
-    ax.plot(df['threads'], df['total_bandwidth'], 'o-', linewidth=2, markersize=8, label='Total')
-    ax.plot(df['threads'], df['read_bandwidth'], 's-', linewidth=2, markersize=6, label='Read')
-    ax.plot(df['threads'], df['write_bandwidth'], '^-', linewidth=2, markersize=6, label='Write')
+    
+    if has_cxl:
+        ax.plot(df['threads'], df['cxl_total_bandwidth'], 'o-', linewidth=2, markersize=8, label='CXL Total')
+        ax.plot(df['threads'], df['cxl_read_bandwidth'], 's-', linewidth=2, markersize=6, label='CXL Read')
+        ax.plot(df['threads'], df['cxl_write_bandwidth'], '^-', linewidth=2, markersize=6, label='CXL Write')
+        ax.set_ylabel('CXL Bandwidth (MB/s)')
+        ax.set_title(f'CXL Bandwidth Scaling with Thread Count (Read Ratio = {TEST2_READ_RATIO})')
+    else:
+        ax.plot(df['threads'], df['total_bandwidth'], 'o-', linewidth=2, markersize=8, label='Total')
+        ax.plot(df['threads'], df['read_bandwidth'], 's-', linewidth=2, markersize=6, label='Read')
+        ax.plot(df['threads'], df['write_bandwidth'], '^-', linewidth=2, markersize=6, label='Write')
+        ax.set_ylabel('Bandwidth (MB/s)')
+        ax.set_title(f'System Bandwidth Scaling with Thread Count (Read Ratio = {TEST2_READ_RATIO})')
+    
     ax.set_xlabel('Number of Threads')
-    ax.set_ylabel('Bandwidth (MB/s)')
-    ax.set_title(f'Bandwidth Scaling with Thread Count (Read Ratio = {TEST2_READ_RATIO})')
     ax.set_xscale('log')
     ax.grid(True, alpha=0.3)
     ax.legend()
@@ -228,12 +559,20 @@ def create_test2_figures(df):
     plt.close()
     
     # 2. Efficiency plot
-    df['bandwidth_per_thread'] = df['total_bandwidth'] / df['threads']
-    fig, ax = plt.subplots(figsize=(12, 8))
-    ax.plot(df['threads'], df['bandwidth_per_thread'], 'o-', linewidth=2, markersize=8)
+    if has_cxl:
+        df['cxl_bandwidth_per_thread'] = df['cxl_total_bandwidth'] / df['threads']
+        fig, ax = plt.subplots(figsize=(12, 8))
+        ax.plot(df['threads'], df['cxl_bandwidth_per_thread'], 'o-', linewidth=2, markersize=8)
+        ax.set_ylabel('CXL Bandwidth per Thread (MB/s)')
+        ax.set_title(f'CXL Bandwidth Efficiency (Read Ratio = {TEST2_READ_RATIO})')
+    else:
+        df['bandwidth_per_thread'] = df['total_bandwidth'] / df['threads']
+        fig, ax = plt.subplots(figsize=(12, 8))
+        ax.plot(df['threads'], df['bandwidth_per_thread'], 'o-', linewidth=2, markersize=8)
+        ax.set_ylabel('Bandwidth per Thread (MB/s)')
+        ax.set_title(f'Bandwidth Efficiency (Read Ratio = {TEST2_READ_RATIO})')
+    
     ax.set_xlabel('Number of Threads')
-    ax.set_ylabel('Bandwidth per Thread (MB/s)')
-    ax.set_title(f'Bandwidth Efficiency (Read Ratio = {TEST2_READ_RATIO})')
     ax.set_xscale('log')
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
@@ -273,6 +612,35 @@ def create_test2_figures(df):
     plt.tight_layout()
     plt.savefig(os.path.join(FIGURES_DIR, 'test2_scalability.png'), dpi=300)
     plt.close()
+    
+    # 5. CXL vs System bandwidth comparison (if CXL data available)
+    if has_cxl:
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 10), sharex=True)
+        
+        # Top plot: System bandwidth
+        ax1.plot(df['threads'], df['total_bandwidth'], 'o-', linewidth=2, markersize=8, label='System Total')
+        ax1.plot(df['threads'], df['read_bandwidth'], 's-', linewidth=2, markersize=6, label='System Read')
+        ax1.plot(df['threads'], df['write_bandwidth'], '^-', linewidth=2, markersize=6, label='System Write')
+        ax1.set_ylabel('System Bandwidth (MB/s)')
+        ax1.set_title('System vs CXL Memory Bandwidth Scaling')
+        ax1.set_yscale('log')
+        ax1.grid(True, alpha=0.3)
+        ax1.legend()
+        
+        # Bottom plot: CXL bandwidth
+        ax2.plot(df['threads'], df['cxl_total_bandwidth'], 'o-', linewidth=2, markersize=8, label='CXL Total', color='darkred')
+        ax2.plot(df['threads'], df['cxl_read_bandwidth'], 's-', linewidth=2, markersize=6, label='CXL Read', color='darkgreen')
+        ax2.plot(df['threads'], df['cxl_write_bandwidth'], '^-', linewidth=2, markersize=6, label='CXL Write', color='darkblue')
+        ax2.set_xlabel('Number of Threads')
+        ax2.set_ylabel('CXL Bandwidth (MB/s)')
+        ax2.set_xscale('log')
+        ax2.set_yscale('log')
+        ax2.grid(True, alpha=0.3)
+        ax2.legend()
+        
+        plt.tight_layout()
+        plt.savefig(os.path.join(FIGURES_DIR, 'test2_cxl_vs_system_comparison.png'), dpi=300)
+        plt.close()
 
 def create_figures(df):
     """Create various visualization figures"""
@@ -439,6 +807,20 @@ def main():
     if not os.path.exists("./double_bandwidth"):
         print("Error: double_bandwidth executable not found!")
         print("Please build it first with 'make double_bandwidth'")
+        return
+    
+    # Check if PCM memory tool exists
+    if not os.path.exists(PCM_MEMORY_PATH):
+        print(f"Error: PCM memory tool not found at {PCM_MEMORY_PATH}")
+        print("Please build PCM tools first")
+        return
+    
+    # Check for sudo access (required for PCM)
+    try:
+        subprocess.run(["sudo", "-n", "true"], check=True, capture_output=True)
+    except subprocess.CalledProcessError:
+        print("Error: This script requires sudo access for PCM memory monitoring")
+        print("Please run with sudo or configure passwordless sudo")
         return
     
     # Ask which test to run

@@ -1,0 +1,34 @@
+{
+  "thread_mapping": [
+    {
+      "thread": 0,
+      "cpu": 0,
+      "numa_node": 0
+    },
+    {
+      "thread": 1,
+      "cpu": 1,
+      "numa_node": 0
+    },
+    {
+      "thread": 2,
+      "cpu": 4,
+      "numa_node": 1
+    },
+    {
+      "thread": 3,
+      "cpu": 5,
+      "numa_node": 1
+    },
+    {
+      "thread": 4,
+      "cpu": 8,
+      "numa_node": 2
+    },
+    {
+      "thread": 5,
+      "cpu": 9,
+      "numa_node": 2
+    }
+  ]
+} 

@@ -1,0 +1,2 @@
+test_name,threads,read_ratio,duration,buffer_size,block_size,read_bandwidth_mbps,write_bandwidth_mbps,total_bandwidth_mbps,read_iops,write_iops,total_iops
+single_test,4,0.5,60,1073741824,4096,1487.67,1374.08,2861.75,380844.0,351765.0,732609.0

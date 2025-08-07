@@ -54,11 +54,11 @@ enum Commands {
     /// Generate a pattern from workload specification
     Generate {
         /// Workload type
-        #[arg(short, long)]
+        #[arg(short = 't', long)]
         workload_type: Option<String>,
         
         /// Path to workload specification JSON file
-        #[arg(short, long)]
+        #[arg(short = 'w', long)]
         workload: Option<PathBuf>,
         
         /// Number of operations to generate
@@ -222,7 +222,7 @@ fn execute_command(
     }
     
     // Execute pattern
-    let executor = PatternExecutor::new(pattern, address_map, schedule_map, execution_config)?;
+    let executor = PatternExecutor::new(pattern)?;
     let results = executor.execute()?;
     
     // Display results

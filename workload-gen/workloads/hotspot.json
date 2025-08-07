@@ -1,0 +1,12 @@
+{
+  "name": "hotspot_access",
+  "workload_type": "hotspot",
+  "params": {
+    "block_size": 8192,
+    "read_ratio": 0.8,
+    "operations": 1200,
+    "threads": 6,
+    "hotspot_ratio": 0.2,
+    "hotspot_percentage": 0.8
+  }
+} 

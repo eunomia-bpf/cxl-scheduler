@@ -1,0 +1,11 @@
+{
+  "name": "analytics_workload",
+  "workload_type": "analytics",
+  "params": {
+    "block_size": 1048576,
+    "read_ratio": 0.95,
+    "operations": 500,
+    "threads": 4,
+    "compute_intensity": 1000000
+  }
+} 

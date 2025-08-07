@@ -1,0 +1,19 @@
+{
+  "memory_regions": [
+    {
+      "name": "system_memory",
+      "base": 0,
+      "size": 1073741824,
+      "type": "dram",
+      "numa_node": 0
+    },
+    {
+      "name": "cxl_memory",
+      "base": 1073741824,
+      "size": 2147483648,
+      "type": "cxl",
+      "device": "/dev/cxl0",
+      "numa_node": 1
+    }
+  ]
+} 

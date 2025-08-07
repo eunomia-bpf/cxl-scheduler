@@ -1,0 +1,19 @@
+[
+  {
+    "test_name": "single_test",
+    "start_time": "2025-07-25 22:25:08.160163",
+    "config": {
+      "threads": 4,
+      "read_ratio": 0.5,
+      "duration": 60,
+      "buffer_size": 1073741824,
+      "block_size": 4096
+    },
+    "read_bandwidth_mbps": 1487.67,
+    "write_bandwidth_mbps": 1374.08,
+    "total_bandwidth_mbps": 2861.75,
+    "read_iops": 380844.0,
+    "write_iops": 351765.0,
+    "total_iops": 732609.0
+  }
+]
